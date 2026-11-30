@@ -3,6 +3,7 @@ import hmac
 import logging
 import os
 import re
+import random
 import sqlite3
 import time
 from pathlib import Path
@@ -16,7 +17,7 @@ from telethon.sessions import StringSession
 
 NAME = re.compile(r"[a-z][a-z0-9_]{3,30}[a-z0-9]")
 MARKET = "https://fragment.com/"
-HOME = "✦  РАДАР ИМЁН\n\nПосмотри аукционы или отправь @имя, чтобы следить за ним."
+HOME = "✦  РАДАР ИМЁН\n\nВыбери источник имён. Я сам подберу варианты и посмотрю, есть ли у них публичная страница."
 logging.basicConfig(level=logging.WARNING)
 logging.getLogger("telegram").setLevel(logging.CRITICAL)
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -24,9 +25,73 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 def menu():
     return InlineKeyboardMarkup([
+        [Button("✦ Английские слова", callback_data="words"), Button("✧ Наборы букв", callback_data="letters")],
         [Button("✧ Аукционы", callback_data="market"), Button("☆ Мой список", callback_data="list")],
         [Button("◎ Слежение", callback_data="status"), Button("→ Fragment", url=MARKET)],
     ])
+
+
+WORDS = "amber aspen atlas azure birch bloom breeze brook cedar cloud comet coral crane crest delta dream drift ember fable fern flint flora frost glade gleam grove haven hazel ivory jade larch lilac lotus lumen lunar maple marsh mist moon night ocean olive onyx orbit pearl prism raven ridge river robin sable satin shade shore solar spark stone storm swift thorn tide trail veil velvet violet vista willow wisp".split()
+
+
+def candidate(mode, words):
+    if mode == "letters":
+        return "".join(random.choice("bcdfghjklmnprstvwz" if i % 2 == 0 else "aeiou")
+                       for i in range(random.choice((5, 6, 7))))
+    first = random.choice(words)
+    if len(first) >= 5 and random.random() < 0.25:
+        return first
+    return first + random.choice(WORDS)
+
+
+async def word_pool(app, http):
+    if time.time() < app.bot_data.get("words_until", 0):
+        return app.bot_data["words"]
+    pool = WORDS.copy()
+    try:
+        response = await http.get("https://api.datamuse.com/words",
+                                  params={"ml": random.choice(["forest", "light", "ocean", "night"]), "max": 100})
+        response.raise_for_status()
+        pool.extend(item["word"] for item in response.json()
+                    if isinstance(item, dict) and re.fullmatch("[a-z]{3,8}", str(item.get("word", ""))))
+    except (httpx.HTTPError, ValueError, TypeError):
+        pass
+    app.bot_data.update(words=pool, words_until=time.time() + 3600)
+    return pool
+
+
+async def public_hint(http, name):
+    try:
+        page = await http.get("https://t.me/" + name)
+        page.raise_for_status()
+        soup = BeautifulSoup(page.text, "html.parser")
+        description = soup.select_one(".tgme_page_description")
+        if soup.select_one(".tgme_page_title"):
+            return "есть публичный профиль"
+        if description and "you can contact" in description.get_text(" ", strip=True).lower():
+            return "профиль не найден"
+    except httpx.HTTPError:
+        pass
+    return "проверка не удалась"
+
+
+async def discover(app, mode):
+    async with httpx.AsyncClient(timeout=5) as http:
+        words = await word_pool(app, http) if mode == "words" else WORDS
+        names = []
+        while len(names) < 6:
+            name = candidate(mode, words)
+            if name not in names:
+                names.append(name)
+        hints = await asyncio.gather(*(public_hint(http, name) for name in names))
+    rows = [(n, h) for n, h in zip(names, hints) if h != "есть публичный профиль"]
+    lines = ["✦  ПОДБОР ИМЁН", ""]
+    lines.extend(f"@{n}  ·  {h}" for n, h in rows)
+    if not rows:
+        lines.append("У всех шести вариантов уже есть профиль.")
+    lines.extend(["", "Даже без публичного профиля имя может быть занято или выставлено на Fragment.",
+                  "Отправь @имя, чтобы добавить его в список."])
+    return "\n".join(lines), menu()
 
 
 def parse_market(html):
@@ -85,7 +150,12 @@ async def handle(update: Update, context):
     action = query.data if query else (update.effective_message.text or "").strip()
     conn = db(app)
     keyboard = menu()
-    if action in ("market", "/market"):
+    if action in ("words", "/words", "letters", "/letters", "/find"):
+        message, keyboard = await discover(app, "letters" if "letters" in action else "words")
+    elif action in ("/pause", "/resume"):
+        conn.execute("update discovery set enabled=?", (int(action == "/resume"),))
+        message = "Автоподбор включён." if action == "/resume" else "Автоподбор приостановлен."
+    elif action in ("market", "/market"):
         message, keyboard = await market()
     elif action in ("list", "/list"):
         names = conn.execute("select name,state from watch order by name").fetchall()
@@ -101,7 +171,7 @@ async def handle(update: Update, context):
         ready = bool(app.bot_data.get("client"))
         message = "◎  СЛЕЖЕНИЕ\n\n" + ("Проверка списка включена." if ready else "Для проверки имён подключи аккаунт и канал в настройках запуска.")
         if ready:
-            message += "\nЗахват " + ("включён." if armed else "выключен.") + "\nПервое свободное имя из списка будет назначено каналу после включения захвата."
+            message += "\nЗахват " + ("включён." if armed else "выключен.") + "\nПроверяю список и новые сочетания автоматически. При включённом захвате первое свободное имя назначу каналу."
             keyboard = InlineKeyboardMarkup([[Button("Выключить захват" if armed else "Включить захват", callback_data="off" if armed else "arm")], [Button("← В меню", callback_data="home")]])
     elif action.startswith(("/remove ", "/watch ", "@")):
         name = action.split()[-1].lstrip("@").lower()
@@ -122,13 +192,39 @@ async def handle(update: Update, context):
     await update.effective_message.reply_text(message, reply_markup=keyboard)
 
 
+async def public_scan(app):
+    while True:
+        conn = db(app)
+        if conn.execute("select enabled from discovery").fetchone()[0] and app.bot_data["owner"]:
+            try:
+                async with httpx.AsyncClient(timeout=6) as http:
+                    mode = random.choice(("words", "letters"))
+                    words = await word_pool(app, http) if mode == "words" else WORDS
+                    for _ in range(3):
+                        name = candidate(mode, words)
+                        if await public_hint(http, name) == "профиль не найден":
+                            await app.bot.send_message(app.bot_data["owner"],
+                                f"✦ Новый кандидат  ·  @{name}\nПубличный профиль не найден. Доступность для регистрации ещё не подтверждена.\n\n/pause — приостановить, /resume — продолжить.",
+                                reply_markup=menu())
+                            break
+            except Exception as exc:
+                logging.warning("Discovery failed (%s)", type(exc).__name__)
+        await asyncio.sleep(1800)
+
+
 async def scan(app):
     client = app.bot_data["client"]
     channel = app.bot_data["channel"]
     conn = db(app)
+    auto_turn = False
     while True:
         delay = 30
         row = conn.execute("select name,state from watch where state != 'получено' order by checked,name limit 1").fetchone()
+        auto_turn = not auto_turn
+        generated = (auto_turn or not row) and bool(conn.execute("select enabled from discovery").fetchone()[0])
+        if generated:
+            mode = random.choice(("words", "letters"))
+            row = (candidate(mode, app.bot_data.get("words", WORDS)), "")
         if row:
             name, old = row
             conn.execute("update watch set checked=? where name=?", (time.time(), name))
@@ -152,7 +248,9 @@ async def scan(app):
                     state = "доступно через Fragment"
                 except errors.UsernameInvalidError:
                     state = "недопустимо"
-                if state != old:
+                if generated and state in ("свободно", "получено"):
+                    conn.execute("insert or ignore into watch(name,state,checked) values (?,?,?)", (name, state, time.time()))
+                if state != old and (not generated or state in ("свободно", "получено", "у канала уже есть имя")):
                     conn.execute("update watch set state=? where name=?", (state, name))
                     await app.bot.send_message(app.bot_data["owner"], f"✦ @{name}  ·  {state}", reply_markup=menu())
             except errors.FloodWaitError as exc:
@@ -170,6 +268,8 @@ async def start(app):
     conn.executescript("""
         create table if not exists watch(name text primary key,state text default 'в очереди', checked real default 0);
         create table if not exists owner(slot integer primary key, user_id integer);
+        create table if not exists discovery(enabled integer);
+        insert into discovery select 1 where not exists(select 1 from discovery);
         create table if not exists settings(armed integer);
         insert into settings select 0 where not exists(select 1 from settings);
     """)
@@ -188,13 +288,16 @@ async def start(app):
         else:
             raise RuntimeError("Configured channel missing from dialogs")
         app.bot_data["task"] = asyncio.create_task(scan(app))
+    else:
+        app.bot_data["task"] = asyncio.create_task(public_scan(app))
 
 
 async def stop(app):
     if task := app.bot_data.get("task"):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-        await app.bot_data["client"].disconnect()
+        if app.bot_data.get("client"):
+            await app.bot_data["client"].disconnect()
     db(app).close()
 
 
