@@ -130,7 +130,7 @@ async def deep_search(app, status):
             if unavailable:
                 message += f" Без результата проверки: {unavailable}."
         if matches:
-            await status.edit_media(InputMediaPhoto(FOUND_PHOTO, caption=message), reply_markup=result_keyboard())
+            await status.edit_media(InputMediaPhoto(FOUND_PHOTO.read_bytes(), filename=FOUND_PHOTO.name, caption=message), reply_markup=result_keyboard())
         else:
             await status.edit_text(message, reply_markup=result_keyboard())
     except Exception as exc:
