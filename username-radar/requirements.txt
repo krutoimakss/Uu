@@ -1,0 +1,4 @@
+python-telegram-bot[webhooks]==21.11.1
+Telethon==1.40.0
+beautifulsoup4==4.13.4
+httpx[socks]==0.28.1
