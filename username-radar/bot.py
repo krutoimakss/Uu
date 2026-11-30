@@ -25,6 +25,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 def menu():
     return InlineKeyboardMarkup([
+        [Button("⌕ Долгий поиск", callback_data="deep")],
         [Button("✦ Английские слова", callback_data="words"), Button("✧ Наборы букв", callback_data="letters")],
         [Button("✧ Аукционы", callback_data="market"), Button("☆ Мой список", callback_data="list")],
         [Button("◎ Слежение", callback_data="status"), Button("→ Fragment", url=MARKET)],
@@ -73,6 +74,60 @@ async def public_hint(http, name):
     except httpx.HTTPError:
         pass
     return "проверка не удалась"
+
+
+DEEP_BATCH = 24
+
+
+def result_keyboard():
+    return InlineKeyboardMarkup([[Button("✧ Ещё варианты", callback_data="more")],
+                                 [Button("← В меню", callback_data="home")]])
+
+
+def next_result(app):
+    name = app.bot_data["candidates"].pop(0)
+    return f"✦ Кандидат  ·  @{name}\n\nПубличный профиль не найден. Доступность для регистрации ещё не подтверждена."
+
+
+async def deep_search(app, status):
+    checked = 0
+    matches = []
+    unavailable = 0
+    try:
+        async with httpx.AsyncClient(timeout=5) as http:
+            words = await word_pool(app, http)
+            seen = app.bot_data.setdefault("recent_names", {})
+            for index in range(DEEP_BATCH):
+                mode = "words" if index % 2 == 0 else "letters"
+                name = candidate(mode, words)
+                while name in seen:
+                    name = candidate(mode, words)
+                seen[name] = None
+                if len(seen) > 512:
+                    del seen[next(iter(seen))]
+                hint = await public_hint(http, name)
+                checked += 1
+                if hint == "профиль не найден":
+                    matches.append(name)
+                elif hint == "проверка не удалась":
+                    unavailable += 1
+                if checked in (8, 16):
+                    await status.edit_text(f"⌕ Ищу имена… Проверено {checked} из {DEEP_BATCH}.")
+                if checked < DEEP_BATCH:
+                    await asyncio.sleep(2)
+        app.bot_data["candidates"] = sorted(matches, key=len)
+        if matches:
+            message = next_result(app)
+        elif unavailable == checked:
+            message = "Telegram не вернул данные по этой подборке. Попробуй ещё раз позже."
+        else:
+            message = f"Проверено {checked}. В этой подборке кандидатов без публичного профиля не нашлось."
+            if unavailable:
+                message += f" Без результата проверки: {unavailable}."
+        await status.edit_text(message, reply_markup=result_keyboard())
+    except Exception as exc:
+        logging.warning("Long search failed (%s)", type(exc).__name__)
+        await status.edit_text("Поиск прервался. Нажми кнопку, чтобы повторить.", reply_markup=result_keyboard())
 
 
 async def discover(app, mode):
@@ -150,6 +205,16 @@ async def handle(update: Update, context):
     action = query.data if query else (update.effective_message.text or "").strip()
     conn = db(app)
     keyboard = menu()
+    if action in ("deep", "more", "/deep"):
+        task = app.bot_data.get("deep_task")
+        if task and not task.done():
+            await update.effective_message.reply_text("⌕ Поиск уже идёт. Результат появится в сообщении со счётчиком.")
+        elif action == "more" and app.bot_data.get("candidates"):
+            await update.effective_message.reply_text(next_result(app), reply_markup=result_keyboard())
+        else:
+            status = await update.effective_message.reply_text(f"⌕ Ищу имена… Проверено 0 из {DEEP_BATCH}.")
+            app.bot_data["deep_task"] = app.create_task(deep_search(app, status), update=update)
+        return
     if action in ("words", "/words", "letters", "/letters", "/find"):
         message, keyboard = await discover(app, "letters" if "letters" in action else "words")
     elif action in ("/pause", "/resume"):
