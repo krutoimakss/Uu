@@ -66,6 +66,27 @@ async def word_pool(app, http):
     return pool
 
 
+CANDIDATE = "профиль и лот не найдены"
+UNKNOWN = "проверка не удалась"
+
+
+def fragment_hint(html, name):
+    soup = BeautifulSoup(html, "html.parser")
+    statuses = []
+    for row in soup.select("tr"):
+        link = row.select_one('a[href="/username/' + name + '"]')
+        labels = row.select(".tm-value, .table-cell-value")
+        exact = any(label.get_text(strip=True).lower() in (name, "@" + name) for label in labels)
+        if not link and not exact:
+            continue
+        statuses.extend((node.get_text(strip=True).lower(), node.get("class", []))
+                        for node in row.select('[class*="tm-status-"]') if node.get_text(strip=True))
+    if statuses and all(value == "unavailable" and "tm-status-unavail" in classes
+                        for value, classes in statuses):
+        return CANDIDATE
+    return "имя на Fragment" if statuses else UNKNOWN
+
+
 async def public_hint(http, name):
     try:
         page = await http.get("https://t.me/" + name)
@@ -75,7 +96,9 @@ async def public_hint(http, name):
         if soup.select_one(".tgme_page_title"):
             return "есть публичный профиль"
         if description and "you can contact" in description.get_text(" ", strip=True).lower():
-            return "профиль не найден"
+            market = await http.get(MARKET, params={"query": name})
+            market.raise_for_status()
+            return fragment_hint(market.text, name)
     except httpx.HTTPError:
         pass
     return "проверка не удалась"
@@ -89,8 +112,14 @@ def result_keyboard():
                                  [Button("← В меню", callback_data="home")]])
 
 
-def next_result(app):
-    name = app.bot_data["candidates"].pop(0)
+async def next_result(app):
+    async with httpx.AsyncClient(timeout=5) as http:
+        while app.bot_data["candidates"]:
+            name = app.bot_data["candidates"].pop(0)
+            if await public_hint(http, name) == CANDIDATE:
+                break
+        else:
+            return None
     return f"✦ Кандидат  ·  @{name}\n\nПубличный профиль не найден. Доступность для регистрации ещё не подтверждена."
 
 
@@ -112,7 +141,7 @@ async def deep_search(app, status):
                     del seen[next(iter(seen))]
                 hint = await public_hint(http, name)
                 checked += 1
-                if hint == "профиль не найден":
+                if hint == CANDIDATE:
                     matches.append(name)
                 elif hint == "проверка не удалась":
                     unavailable += 1
@@ -122,17 +151,17 @@ async def deep_search(app, status):
                     await asyncio.sleep(2)
         app.bot_data["candidates"] = sorted(matches, key=len)
         if matches:
-            message = next_result(app)
+            message = await next_result(app)
         elif unavailable == checked:
-            message = "Telegram не вернул данные по этой подборке. Попробуй ещё раз позже."
+            message = "Не удалось проверить подборку в Telegram и Fragment. Попробуй ещё раз позже."
         else:
             message = f"Проверено {checked}. В этой подборке кандидатов без публичного профиля не нашлось."
             if unavailable:
                 message += f" Без результата проверки: {unavailable}."
-        if matches:
+        if matches and message:
             await status.edit_media(InputMediaPhoto(FOUND_PHOTO.read_bytes(), filename=FOUND_PHOTO.name, caption=message), reply_markup=result_keyboard())
         else:
-            await status.edit_text(message, reply_markup=result_keyboard())
+            await status.edit_text(message or "После повторной проверки кандидатов не осталось.", reply_markup=result_keyboard())
     except Exception as exc:
         logging.warning("Long search failed (%s)", type(exc).__name__)
         await status.edit_text("Поиск прервался. Нажми кнопку, чтобы повторить.", reply_markup=result_keyboard())
@@ -147,14 +176,14 @@ async def discover(app, mode):
             if name not in names:
                 names.append(name)
         hints = await asyncio.gather(*(public_hint(http, name) for name in names))
-    rows = [(n, h) for n, h in zip(names, hints) if h != "есть публичный профиль"]
+    rows = [(n, h) for n, h in zip(names, hints) if h == CANDIDATE]
     lines = ["✦  ПОДБОР ИМЁН", ""]
     lines.extend(f"@{n}  ·  {h}" for n, h in rows)
     if not rows:
-        lines.append("У всех шести вариантов уже есть профиль.")
-    lines.extend(["", "Даже без публичного профиля имя может быть занято или выставлено на Fragment.",
+        lines.append("Подтверждённых кандидатов нет: имя занято, есть на Fragment или проверка недоступна.")
+    lines.extend(["", "Окончательную доступность для регистрации проверяет Telegram.",
                   "Отправь @имя, чтобы добавить его в список."])
-    return "\n".join(lines), menu(), any(h == "профиль не найден" for _, h in rows)
+    return "\n".join(lines), menu(), any(h == CANDIDATE for _, h in rows)
 
 
 def parse_market(html):
@@ -219,7 +248,11 @@ async def handle(update: Update, context):
         if task and not task.done():
             await update.effective_message.reply_text("⌕ Поиск уже идёт. Результат появится в сообщении со счётчиком.")
         elif action == "more" and app.bot_data.get("candidates"):
-            await update.effective_message.reply_photo(FOUND_PHOTO, caption=next_result(app), reply_markup=result_keyboard())
+            message = await next_result(app)
+            if message:
+                await update.effective_message.reply_photo(FOUND_PHOTO, caption=message, reply_markup=result_keyboard())
+            else:
+                await update.effective_message.reply_text("После повторной проверки кандидатов не осталось.", reply_markup=result_keyboard())
         else:
             status = await update.effective_message.reply_text(f"⌕ Ищу имена… Проверено 0 из {DEEP_BATCH}.")
             app.bot_data["deep_task"] = app.create_task(deep_search(app, status), update=update)
@@ -281,7 +314,7 @@ async def public_scan(app):
                     words = await word_pool(app, http) if mode == "words" else WORDS
                     for _ in range(3):
                         name = candidate(mode, words)
-                        if await public_hint(http, name) == "профиль не найден":
+                        if await public_hint(http, name) == CANDIDATE:
                             await app.bot.send_photo(app.bot_data["owner"], FOUND_PHOTO,
                                 caption=f"✦ Новый кандидат  ·  @{name}\nПубличный профиль не найден. Доступность для регистрации ещё не подтверждена.\n\n/pause — приостановить, /resume — продолжить.",
                                 reply_markup=menu())
