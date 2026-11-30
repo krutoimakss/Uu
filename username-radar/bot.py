@@ -11,6 +11,7 @@ from pathlib import Path
 import httpx
 from bs4 import BeautifulSoup
 from telegram import InputMediaPhoto, InlineKeyboardButton as Button, InlineKeyboardMarkup, Update
+from telegram.error import BadRequest, NetworkError
 from telegram.ext import Application, CallbackQueryHandler, MessageHandler, filters
 from telethon import TelegramClient, errors, functions, utils
 from telethon.sessions import StringSession
@@ -310,7 +311,14 @@ async def handle(update: Update, context):
         return
     query = update.callback_query
     if query:
-        await query.answer()
+        try:
+            await query.answer()
+        except BadRequest as exc:
+            if not any(reason in str(exc).lower() for reason in ("query is too old", "query id is invalid", "query_id_invalid")):
+                raise
+            logging.info("Expired button acknowledgement; continuing action")
+        except NetworkError:
+            logging.warning("Button acknowledgement unavailable; continuing action")
     action = query.data if query else (update.effective_message.text or "").strip()
     conn = db(app)
     keyboard = menu()
@@ -539,8 +547,13 @@ async def stop(app):
     db(app).close()
 
 
+async def report_error(update, context):
+    logging.error("Telegram update failed (%s)", type(context.error).__name__)
+
+
 if __name__ == "__main__":
     app = Application.builder().token(os.environ["BOT_TOKEN"]).post_init(start).post_shutdown(stop).build()
+    app.add_error_handler(report_error)
     app.add_handler(CallbackQueryHandler(handle))
     app.add_handler(MessageHandler(filters.TEXT, handle))
     updates = ["message", "callback_query"]
