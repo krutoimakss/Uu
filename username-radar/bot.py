@@ -17,7 +17,7 @@ from telethon.sessions import StringSession
 
 NAME = re.compile(r"[a-z][a-z0-9_]{3,30}[a-z0-9]")
 MARKET = "https://fragment.com/"
-HOME = "✦  РАДАР ИМЁН\n\nОбычный поиск подбирает имена сам. В персональном укажи тему и выбери стиль."
+HOME = "✦  РАДАР ИМЁН\n\nНажми «Долгий поиск», чтобы выбрать обычный или персональный режим."
 logging.basicConfig(level=logging.WARNING)
 logging.getLogger("telegram").setLevel(logging.CRITICAL)
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -30,7 +30,6 @@ FOUND_PHOTO = ASSETS / "found.jpg"
 
 def menu():
     return InlineKeyboardMarkup([
-        [Button("⌕ Обычный поиск", callback_data="normal"), Button("✦ Персональный поиск", callback_data="personal")],
         [Button("⌕ Долгий поиск", callback_data="deep")],
         [Button("✦ Английские слова", callback_data="words"), Button("✧ Наборы букв", callback_data="letters")],
         [Button("✧ Аукционы", callback_data="market"), Button("☆ Мой список", callback_data="list")],
@@ -53,15 +52,31 @@ STYLES = {
     "space": ("Космический", "nova orbit astro lunar star comet", "kosmo orbita luna zvezda kometa mars"),
     "retro": ("Ретро", "pixel tape disco vinyl mono neon", "piksel lenta disk kino retro neon"),
 }
-RU_HINTS = set("privet chatgipiti gipiti noch nochnoy nochnoi gorod kosmos muzyka mu zvezda kot koty mashiny igry krasota volki more les mir pro dlya hochu chtoby svyazano russkiy russkii".split())
-STOP = set("i want about related with the and for a an nickname nicknames name username usernames hochu nik niki imya pro dlya chto chtoby svyazano temoy tema s i na".split())
+LANGUAGES = {"ru": "Русский латиницей", "en": "Английский"}
+TOPICS = {"ночной": "night", "город": "city", "космос": "space", "музыка": "music",
+          "лес": "forest", "море": "sea", "игры": "games", "гонки": "racing", "кот": "cat"}
 
 
-def parse_topic(text):
-    russian = bool(re.search("[а-яё]", text.lower()))
-    words = re.findall("[a-z]+", text.lower().translate(TRANSLIT).replace("~", ""))
-    language = "ru" if russian or any(w in RU_HINTS or re.search("shch|[a-z]{2}(?:skaya|skiy|nyi|naya|noy)$", w) for w in words) else "en"
-    return list(dict.fromkeys(w[:20] for w in words if w not in STOP))[:6], language
+async def topic_roots(text, language):
+    if language == "ru":
+        normalized = text.lower().translate(TRANSLIT).replace("~", "")
+    else:
+        words = re.findall("[а-яё]+", text.lower())
+        if all(word in TOPICS for word in words) and re.fullmatch(r"[а-яёА-ЯЁ ,.-]+", text):
+            normalized = " ".join(TOPICS[word] for word in words)
+        else:
+            async with httpx.AsyncClient(timeout=8) as http:
+                result = await http.get("https://api.mymemory.translated.net/get",
+                                        params={"q": text, "langpair": "ru|en"})
+                result.raise_for_status()
+                payload = result.json()
+                if str(payload.get("responseStatus")) != "200" or payload.get("quotaFinished"):
+                    raise ValueError("Translation unavailable")
+                normalized = payload["responseData"]["translatedText"].lower()
+                if re.search("[а-яё]", normalized):
+                    raise ValueError("Incomplete translation")
+    words = re.findall("[a-z]+", normalized)
+    return list(dict.fromkeys(w[:20] for w in words if w not in {"the", "a", "of", "and", "i", "v", "na"}))[:6]
 
 
 def personal_names(profile):
@@ -78,11 +93,16 @@ def personal_names(profile):
     return options
 
 
-def style_keyboard(language):
-    buttons = [Button(label, callback_data="style_" + key) for key, (label, *_) in STYLES.items()]
-    rows = [buttons[i:i+2] for i in range(0, len(buttons), 2)]
-    rows.append([Button("Язык → " + ("English" if language == "ru" else "Русский транслит"), callback_data="topic_lang")])
-    rows.append([Button("← В меню", callback_data="home")])
+def personal_keyboard(settings):
+    rows = [[Button(("✓ " if settings.get("lang") == key else "") + label,
+                    callback_data="lang_" + key) for key, label in LANGUAGES.items()]]
+    rows.append([Button("✎ Выбрать тему", callback_data="choose_topic")])
+    styles = [Button(("✓ " if settings.get("style") == key else "") + values[0],
+                     callback_data="style_" + key) for key, values in STYLES.items()]
+    rows.extend(styles[i:i+2] for i in range(0, len(styles), 2))
+    if all(settings.get(key) for key in ("lang", "text", "style")):
+        rows.append([Button("⌕ Начать поиск", callback_data="run_personal")])
+    rows.append([Button("← К режимам", callback_data="deep")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -155,6 +175,7 @@ DEEP_BATCH = 24
 
 def result_keyboard():
     return InlineKeyboardMarkup([[Button("✧ Ещё варианты", callback_data="more")],
+                                 [Button("✎ Выбрать тему", callback_data="choose_topic")],
                                  [Button("← В меню", callback_data="home")]])
 
 
@@ -295,35 +316,41 @@ async def handle(update: Update, context):
     keyboard = menu()
     photo = None
     draft = context.user_data
-    if action in ("personal", "/personal"):
-        draft["await_topic"] = True
-        draft.pop("topic", None)
-        await update.effective_message.reply_text("О чём должен быть ник? Напиши тему своими словами. Например: ночной город, privet chat gipiti или street racing.",
-            reply_markup=InlineKeyboardMarkup([[Button("← В меню", callback_data="home")]]))
+    settings = draft.setdefault("preferences", {})
+    if draft.pop("await_topic", False) and not query and not action.startswith(("/", "@")):
+        if not re.search("[а-яё]", action.lower()) or len(action) > 120:
+            draft["await_topic"] = True
+            await update.effective_message.reply_text("Напиши тему по-русски, до 120 символов.")
+            return
+        settings["text"] = action
+        action = "personal"
+    if action in ("deep", "/deep"):
+        await update.effective_message.reply_text("⌕ Долгий поиск · выбери режим", reply_markup=InlineKeyboardMarkup([
+            [Button("Обычный поиск", callback_data="normal"), Button("Персональный поиск", callback_data="personal")],
+            [Button("← В меню", callback_data="home")]]))
         return
-    if draft.get("await_topic") and not query and not action.startswith(("/", "@")):
-        roots, language = parse_topic(action)
-        if not roots:
-            await update.effective_message.reply_text("Напиши хотя бы одно слово кириллицей или латиницей.")
-            return
-        draft["topic"] = (roots, language)
-        action = "topic_ready"
-    draft.pop("await_topic", None)
-    if action in ("topic_ready", "topic_lang") or action.startswith("style_"):
-        if "topic" not in draft:
-            await update.effective_message.reply_text("Начни настройку кнопкой «Персональный поиск».", reply_markup=menu())
-            return
-        roots, language = draft["topic"]
-        if action == "topic_lang":
-            language = "en" if language == "ru" else "ru"
-            draft["topic"] = (roots, language)
-        if not action.startswith("style_"):
-            label = "русский транслит" if language == "ru" else "английский"
-            await update.effective_message.reply_text(f"Тема · {' '.join(roots)}\nЯзык · {label}\nВыбери стиль ника.", reply_markup=style_keyboard(language))
-            return
-        if action[6:] not in STYLES:
-            return
-    if action in ("deep", "more", "/deep") or action.startswith("style_"):
+    if action == "choose_topic":
+        draft["await_topic"] = True
+        await update.effective_message.reply_text("Напиши тему ника по-русски. Например: ночной город.",
+            reply_markup=InlineKeyboardMarkup([[Button("← К настройкам", callback_data="personal")]]))
+        return
+    if action.startswith("lang_") and action[5:] in LANGUAGES:
+        settings["lang"] = action[5:]
+        action = "personal"
+    if action.startswith("style_") and action[6:] in STYLES:
+        settings["style"] = action[6:]
+        action = "personal"
+    if action == "run_personal" and not all(settings.get(k) for k in ("lang", "style", "text")):
+        action = "personal"
+    if action in ("personal", "/personal", "topic_lang"):
+        label = "✦ Персональный поиск\nВыбери язык ника, тему и стиль."
+        if settings.get("text"):
+            label += "\nТема · " + settings["text"]
+        if settings.get("lang") == "en":
+            label += "\nДля перевода произвольной темы используется MyMemory."
+        await update.effective_message.reply_text(label, reply_markup=personal_keyboard(settings))
+        return
+    if action in ("normal", "/normal", "more", "run_personal"):
         task = app.bot_data.get("deep_task")
         if task and not task.done():
             await update.effective_message.reply_text("⌕ Поиск уже идёт. Результат появится в сообщении со счётчиком.")
@@ -334,8 +361,16 @@ async def handle(update: Update, context):
             else:
                 await update.effective_message.reply_text("После повторной проверки кандидатов не осталось.", reply_markup=result_keyboard())
         else:
-            if action.startswith("style_"):
-                profile = (*draft["topic"], action[6:])
+            if action == "run_personal":
+                try:
+                    roots = await topic_roots(settings["text"], settings["lang"])
+                except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
+                    roots = []
+                if not roots:
+                    await update.effective_message.reply_text("Не удалось подготовить тему. Измени её или повтори поиск.",
+                                                             reply_markup=personal_keyboard(settings))
+                    return
+                profile = (roots, settings["lang"], settings["style"])
             else:
                 profile = draft.get("last_profile") if action == "more" else None
             draft["last_profile"] = profile
@@ -344,8 +379,8 @@ async def handle(update: Update, context):
             status = await update.effective_message.reply_text(f"⌕ Ищу имена{detail}…")
             app.bot_data["deep_task"] = app.create_task(deep_search(app, status, profile), update=update)
         return
-    if action in ("normal", "/normal", "words", "/words", "letters", "/letters", "/find"):
-        message, keyboard, found = await discover(app, "mixed" if action in ("normal", "/normal") else ("letters" if "letters" in action else "words"))
+    if action in ("words", "/words", "letters", "/letters", "/find"):
+        message, keyboard, found = await discover(app, "letters" if "letters" in action else "words")
         photo = FOUND_PHOTO if found else None
     elif action in ("/pause", "/resume"):
         conn.execute("update discovery set enabled=?", (int(action == "/resume"),))
