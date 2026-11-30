@@ -10,7 +10,7 @@ from pathlib import Path
 
 import httpx
 from bs4 import BeautifulSoup
-from telegram import InlineKeyboardButton as Button, InlineKeyboardMarkup, Update
+from telegram import InputMediaPhoto, InlineKeyboardButton as Button, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, MessageHandler, filters
 from telethon import TelegramClient, errors, functions, utils
 from telethon.sessions import StringSession
@@ -21,6 +21,11 @@ HOME = "✦  РАДАР ИМЁН\n\nВыбери источник имён. Я �
 logging.basicConfig(level=logging.WARNING)
 logging.getLogger("telegram").setLevel(logging.CRITICAL)
 logging.getLogger("httpx").setLevel(logging.WARNING)
+
+
+ASSETS = Path(__file__).resolve().parent / "assets"
+MENU_PHOTO = ASSETS / "menu.jpg"
+FOUND_PHOTO = ASSETS / "found.jpg"
 
 
 def menu():
@@ -124,7 +129,10 @@ async def deep_search(app, status):
             message = f"Проверено {checked}. В этой подборке кандидатов без публичного профиля не нашлось."
             if unavailable:
                 message += f" Без результата проверки: {unavailable}."
-        await status.edit_text(message, reply_markup=result_keyboard())
+        if matches:
+            await status.edit_media(InputMediaPhoto(FOUND_PHOTO, caption=message), reply_markup=result_keyboard())
+        else:
+            await status.edit_text(message, reply_markup=result_keyboard())
     except Exception as exc:
         logging.warning("Long search failed (%s)", type(exc).__name__)
         await status.edit_text("Поиск прервался. Нажми кнопку, чтобы повторить.", reply_markup=result_keyboard())
@@ -146,7 +154,7 @@ async def discover(app, mode):
         lines.append("У всех шести вариантов уже есть профиль.")
     lines.extend(["", "Даже без публичного профиля имя может быть занято или выставлено на Fragment.",
                   "Отправь @имя, чтобы добавить его в список."])
-    return "\n".join(lines), menu()
+    return "\n".join(lines), menu(), any(h == "профиль не найден" for _, h in rows)
 
 
 def parse_market(html):
@@ -205,18 +213,20 @@ async def handle(update: Update, context):
     action = query.data if query else (update.effective_message.text or "").strip()
     conn = db(app)
     keyboard = menu()
+    photo = None
     if action in ("deep", "more", "/deep"):
         task = app.bot_data.get("deep_task")
         if task and not task.done():
             await update.effective_message.reply_text("⌕ Поиск уже идёт. Результат появится в сообщении со счётчиком.")
         elif action == "more" and app.bot_data.get("candidates"):
-            await update.effective_message.reply_text(next_result(app), reply_markup=result_keyboard())
+            await update.effective_message.reply_photo(FOUND_PHOTO, caption=next_result(app), reply_markup=result_keyboard())
         else:
             status = await update.effective_message.reply_text(f"⌕ Ищу имена… Проверено 0 из {DEEP_BATCH}.")
             app.bot_data["deep_task"] = app.create_task(deep_search(app, status), update=update)
         return
     if action in ("words", "/words", "letters", "/letters", "/find"):
-        message, keyboard = await discover(app, "letters" if "letters" in action else "words")
+        message, keyboard, found = await discover(app, "letters" if "letters" in action else "words")
+        photo = FOUND_PHOTO if found else None
     elif action in ("/pause", "/resume"):
         conn.execute("update discovery set enabled=?", (int(action == "/resume"),))
         message = "Автоподбор включён." if action == "/resume" else "Автоподбор приостановлен."
@@ -254,7 +264,11 @@ async def handle(update: Update, context):
             message = f"☆ @{name} добавлено в список."
     else:
         message = HOME
-    await update.effective_message.reply_text(message, reply_markup=keyboard)
+        photo = MENU_PHOTO
+    if photo:
+        await update.effective_message.reply_photo(photo, caption=message, reply_markup=keyboard)
+    else:
+        await update.effective_message.reply_text(message, reply_markup=keyboard)
 
 
 async def public_scan(app):
@@ -268,8 +282,8 @@ async def public_scan(app):
                     for _ in range(3):
                         name = candidate(mode, words)
                         if await public_hint(http, name) == "профиль не найден":
-                            await app.bot.send_message(app.bot_data["owner"],
-                                f"✦ Новый кандидат  ·  @{name}\nПубличный профиль не найден. Доступность для регистрации ещё не подтверждена.\n\n/pause — приостановить, /resume — продолжить.",
+                            await app.bot.send_photo(app.bot_data["owner"], FOUND_PHOTO,
+                                caption=f"✦ Новый кандидат  ·  @{name}\nПубличный профиль не найден. Доступность для регистрации ещё не подтверждена.\n\n/pause — приостановить, /resume — продолжить.",
                                 reply_markup=menu())
                             break
             except Exception as exc:
@@ -317,7 +331,11 @@ async def scan(app):
                     conn.execute("insert or ignore into watch(name,state,checked) values (?,?,?)", (name, state, time.time()))
                 if state != old and (not generated or state in ("свободно", "получено", "у канала уже есть имя")):
                     conn.execute("update watch set state=? where name=?", (state, name))
-                    await app.bot.send_message(app.bot_data["owner"], f"✦ @{name}  ·  {state}", reply_markup=menu())
+                    caption = f"✦ @{name}  ·  {state}"
+                    if state in ("свободно", "получено"):
+                        await app.bot.send_photo(app.bot_data["owner"], FOUND_PHOTO, caption=caption, reply_markup=menu())
+                    else:
+                        await app.bot.send_message(app.bot_data["owner"], caption, reply_markup=menu())
             except errors.FloodWaitError as exc:
                 delay = max(delay, exc.seconds + 1)
             except Exception as exc:
