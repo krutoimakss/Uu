@@ -17,7 +17,7 @@ from telethon.sessions import StringSession
 
 NAME = re.compile(r"[a-z][a-z0-9_]{3,30}[a-z0-9]")
 MARKET = "https://fragment.com/"
-HOME = "✦  РАДАР ИМЁН\n\nВыбери источник имён. Я сам подберу варианты и посмотрю, есть ли у них публичная страница."
+HOME = "✦  РАДАР ИМЁН\n\nОбычный поиск подбирает имена сам. В персональном укажи тему и выбери стиль."
 logging.basicConfig(level=logging.WARNING)
 logging.getLogger("telegram").setLevel(logging.CRITICAL)
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -30,6 +30,7 @@ FOUND_PHOTO = ASSETS / "found.jpg"
 
 def menu():
     return InlineKeyboardMarkup([
+        [Button("⌕ Обычный поиск", callback_data="normal"), Button("✦ Персональный поиск", callback_data="personal")],
         [Button("⌕ Долгий поиск", callback_data="deep")],
         [Button("✦ Английские слова", callback_data="words"), Button("✧ Наборы букв", callback_data="letters")],
         [Button("✧ Аукционы", callback_data="market"), Button("☆ Мой список", callback_data="list")],
@@ -38,6 +39,51 @@ def menu():
 
 
 WORDS = "amber aspen atlas azure birch bloom breeze brook cedar cloud comet coral crane crest delta dream drift ember fable fern flint flora frost glade gleam grove haven hazel ivory jade larch lilac lotus lumen lunar maple marsh mist moon night ocean olive onyx orbit pearl prism raven ridge river robin sable satin shade shore solar spark stone storm swift thorn tide trail veil velvet violet vista willow wisp".split()
+
+
+TRANSLIT = str.maketrans(dict(zip(
+    "абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+    "a b v g d e yo zh z i y k l m n o p r s t u f kh ts ch sh shch _ y _ e yu ya".replace("_", "~").split()
+)))
+STYLES = {
+    "bold": ("Брутальный", "iron steel fang grit forge storm", "stal grom volk klyk dym burya"),
+    "brand": ("Для бренда", "lab club studio hub house shop", "dom mir marka klub lavka ceh"),
+    "trend": ("Трендовый", "wave hype vibe loop drop flux", "vayb top ritm volna hit dvizh"),
+    "beauty": ("Красивый", "aura pearl silk rose mist glow", "luna rosa shelk svet zarya iskra"),
+    "space": ("Космический", "nova orbit astro lunar star comet", "kosmo orbita luna zvezda kometa mars"),
+    "retro": ("Ретро", "pixel tape disco vinyl mono neon", "piksel lenta disk kino retro neon"),
+}
+RU_HINTS = set("privet chatgipiti gipiti noch nochnoy nochnoi gorod kosmos muzyka mu zvezda kot koty mashiny igry krasota volki more les mir pro dlya hochu chtoby svyazano russkiy russkii".split())
+STOP = set("i want about related with the and for a an nickname nicknames name username usernames hochu nik niki imya pro dlya chto chtoby svyazano temoy tema s i na".split())
+
+
+def parse_topic(text):
+    russian = bool(re.search("[а-яё]", text.lower()))
+    words = re.findall("[a-z]+", text.lower().translate(TRANSLIT).replace("~", ""))
+    language = "ru" if russian or any(w in RU_HINTS or re.search("shch|[a-z]{2}(?:skaya|skiy|nyi|naya|noy)$", w) for w in words) else "en"
+    return list(dict.fromkeys(w[:20] for w in words if w not in STOP))[:6], language
+
+
+def personal_names(profile):
+    roots, language, style = profile
+    accents = STYLES[style][1 if language == "en" else 2].split()
+    bases = list(roots)
+    if len(roots) > 1:
+        bases.insert(0, "".join(roots[:3])[:24])
+    variants = {name for root in bases for accent in accents
+                for name in (root + accent, accent + root, root + "_" + accent, accent + "_" + root)
+                if NAME.fullmatch(name)}
+    options = sorted(variants)
+    random.shuffle(options)
+    return options
+
+
+def style_keyboard(language):
+    buttons = [Button(label, callback_data="style_" + key) for key, (label, *_) in STYLES.items()]
+    rows = [buttons[i:i+2] for i in range(0, len(buttons), 2)]
+    rows.append([Button("Язык → " + ("English" if language == "ru" else "Русский транслит"), callback_data="topic_lang")])
+    rows.append([Button("← В меню", callback_data="home")])
+    return InlineKeyboardMarkup(rows)
 
 
 def candidate(mode, words):
@@ -123,18 +169,22 @@ async def next_result(app):
     return f"✦ Кандидат  ·  @{name}\n\nПубличный профиль не найден. Доступность для регистрации ещё не подтверждена."
 
 
-async def deep_search(app, status):
+async def deep_search(app, status, profile=None):
     checked = 0
     matches = []
     unavailable = 0
     try:
         async with httpx.AsyncClient(timeout=5) as http:
-            words = await word_pool(app, http)
+            themed = personal_names(profile) if profile else []
+            words = [] if profile else await word_pool(app, http)
             seen = app.bot_data.setdefault("recent_names", {})
-            for index in range(DEEP_BATCH):
+            if profile:
+                themed.sort(key=lambda name: name in seen)
+            total = min(DEEP_BATCH, len(themed)) if profile else DEEP_BATCH
+            for index in range(total):
                 mode = "words" if index % 2 == 0 else "letters"
-                name = candidate(mode, words)
-                while name in seen:
+                name = themed[index] if profile else candidate(mode, words)
+                while not profile and name in seen:
                     name = candidate(mode, words)
                 seen[name] = None
                 if len(seen) > 512:
@@ -146,8 +196,8 @@ async def deep_search(app, status):
                 elif hint == "проверка не удалась":
                     unavailable += 1
                 if checked in (8, 16):
-                    await status.edit_text(f"⌕ Ищу имена… Проверено {checked} из {DEEP_BATCH}.")
-                if checked < DEEP_BATCH:
+                    await status.edit_text(f"⌕ Ищу имена… Проверено {checked} из {total}.")
+                if checked < total:
                     await asyncio.sleep(2)
         app.bot_data["candidates"] = sorted(matches, key=len)
         if matches:
@@ -172,7 +222,8 @@ async def discover(app, mode):
         words = await word_pool(app, http) if mode == "words" else WORDS
         names = []
         while len(names) < 6:
-            name = candidate(mode, words)
+            kind = ("words" if len(names) % 2 == 0 else "letters") if mode == "mixed" else mode
+            name = candidate(kind, words)
             if name not in names:
                 names.append(name)
         hints = await asyncio.gather(*(public_hint(http, name) for name in names))
@@ -243,7 +294,36 @@ async def handle(update: Update, context):
     conn = db(app)
     keyboard = menu()
     photo = None
-    if action in ("deep", "more", "/deep"):
+    draft = context.user_data
+    if action in ("personal", "/personal"):
+        draft["await_topic"] = True
+        draft.pop("topic", None)
+        await update.effective_message.reply_text("О чём должен быть ник? Напиши тему своими словами. Например: ночной город, privet chat gipiti или street racing.",
+            reply_markup=InlineKeyboardMarkup([[Button("← В меню", callback_data="home")]]))
+        return
+    if draft.get("await_topic") and not query and not action.startswith(("/", "@")):
+        roots, language = parse_topic(action)
+        if not roots:
+            await update.effective_message.reply_text("Напиши хотя бы одно слово кириллицей или латиницей.")
+            return
+        draft["topic"] = (roots, language)
+        action = "topic_ready"
+    draft.pop("await_topic", None)
+    if action in ("topic_ready", "topic_lang") or action.startswith("style_"):
+        if "topic" not in draft:
+            await update.effective_message.reply_text("Начни настройку кнопкой «Персональный поиск».", reply_markup=menu())
+            return
+        roots, language = draft["topic"]
+        if action == "topic_lang":
+            language = "en" if language == "ru" else "ru"
+            draft["topic"] = (roots, language)
+        if not action.startswith("style_"):
+            label = "русский транслит" if language == "ru" else "английский"
+            await update.effective_message.reply_text(f"Тема · {' '.join(roots)}\nЯзык · {label}\nВыбери стиль ника.", reply_markup=style_keyboard(language))
+            return
+        if action[6:] not in STYLES:
+            return
+    if action in ("deep", "more", "/deep") or action.startswith("style_"):
         task = app.bot_data.get("deep_task")
         if task and not task.done():
             await update.effective_message.reply_text("⌕ Поиск уже идёт. Результат появится в сообщении со счётчиком.")
@@ -254,11 +334,18 @@ async def handle(update: Update, context):
             else:
                 await update.effective_message.reply_text("После повторной проверки кандидатов не осталось.", reply_markup=result_keyboard())
         else:
-            status = await update.effective_message.reply_text(f"⌕ Ищу имена… Проверено 0 из {DEEP_BATCH}.")
-            app.bot_data["deep_task"] = app.create_task(deep_search(app, status), update=update)
+            if action.startswith("style_"):
+                profile = (*draft["topic"], action[6:])
+            else:
+                profile = draft.get("last_profile") if action == "more" else None
+            draft["last_profile"] = profile
+            app.bot_data["candidates"] = []
+            detail = f" · {' '.join(profile[0])} · {STYLES[profile[2]][0]}" if profile else ""
+            status = await update.effective_message.reply_text(f"⌕ Ищу имена{detail}…")
+            app.bot_data["deep_task"] = app.create_task(deep_search(app, status, profile), update=update)
         return
-    if action in ("words", "/words", "letters", "/letters", "/find"):
-        message, keyboard, found = await discover(app, "letters" if "letters" in action else "words")
+    if action in ("normal", "/normal", "words", "/words", "letters", "/letters", "/find"):
+        message, keyboard, found = await discover(app, "mixed" if action in ("normal", "/normal") else ("letters" if "letters" in action else "words"))
         photo = FOUND_PHOTO if found else None
     elif action in ("/pause", "/resume"):
         conn.execute("update discovery set enabled=?", (int(action == "/resume"),))
