@@ -273,7 +273,14 @@ async def next_result(app, draft):
     return f"✦ Кандидат  ·  @{name}\n\n{hint}"
 
 
-async def deep_names(app, http, profile):
+async def deep_names(app, http, profile, finder="rare"):
+    if finder == "classic" and not profile:
+        words = await word_pool(app, http)
+        options = {}
+        for index in range(DEEP_BATCH * 2):
+            kind = "words" if index % 2 == 0 else "letters"
+            options[candidate(kind, words)] = None
+        return list(options)
     if profile and profile[1] == "ru":
         return personal_names(profile)
     if profile:
@@ -295,13 +302,13 @@ async def deep_names(app, http, profile):
     return options
 
 
-async def deep_search(app, status, draft, profile=None):
+async def deep_search(app, status, draft, profile=None, finder="rare"):
     checked = 0
     matches = []
     unavailable = 0
     try:
         async with httpx.AsyncClient(timeout=5) as http:
-            options = await deep_names(app, http, profile)
+            options = await deep_names(app, http, profile, finder)
             seen = draft.setdefault("recent_names", {})
             options.sort(key=lambda name: name in seen)
             batch = options[:DEEP_BATCH]
@@ -474,7 +481,14 @@ async def handle(update: Update, context):
             label += "\nДля перевода произвольной темы используется MyMemory."
         await update.effective_message.reply_text(label, reply_markup=personal_keyboard(settings))
         return
-    if action in ("normal", "/normal", "run_personal", "words", "/words", "letters", "/letters", "/find"):
+    if action in ("normal", "/normal"):
+        await update.effective_message.reply_text(
+            "Выбери искателя. Обычный чередует сочетания букв и английские слова. Редкий проверяет ники из одного английского слова.",
+            reply_markup=InlineKeyboardMarkup([
+                [Button("⌕ Обычный ищик", callback_data="classic"), Button("♢ Редкий ищик", callback_data="rare")],
+                [Button("← К режимам", callback_data="deep")]]))
+        return
+    if action in ("classic", "rare", "run_personal", "words", "/words", "letters", "/letters", "/find"):
         draft["ideas_mode"] = action
     if action == "ideas":
         mode = draft.get("ideas_mode", "normal")
@@ -490,11 +504,11 @@ async def handle(update: Update, context):
             profile = (roots, settings["lang"], settings["style"])
         async with httpx.AsyncClient(timeout=5) as http:
             ideas = ([candidate("letters", WORDS) for _ in range(5)] if mode in ("letters", "/letters")
-                     else (await deep_names(app, http, profile))[:5])
+                     else (await deep_names(app, http, profile, mode))[:5])
         await update.effective_message.reply_text("Идеи · доступность не проверена\n\n" + "\n".join(ideas)
             + "\n\nПроверь имя в Telegram в настройках профиля.", reply_markup=menu(owner))
         return
-    if action in ("normal", "/normal", "more", "run_personal"):
+    if action in ("classic", "rare", "more", "run_personal"):
         task = draft.get("deep_task")
         if task and not task.done():
             await update.effective_message.reply_text("⌕ Поиск уже идёт. Результат появится в сообщении со счётчиком.")
@@ -520,11 +534,13 @@ async def handle(update: Update, context):
                 profile = (roots, settings["lang"], settings["style"])
             else:
                 profile = draft.get("last_profile") if action == "more" else None
+            finder = draft.get("last_finder", "rare") if action == "more" else action
+            draft["last_finder"] = finder
             draft["last_profile"] = profile
             draft["candidates"] = []
             detail = f" · {' '.join(profile[0])} · {STYLES[profile[2]][0]}" if profile else ""
             status = await update.effective_message.reply_text(f"⌕ Ищу имена{detail}…")
-            draft["deep_task"] = app.create_task(deep_search(app, status, draft, profile), update=update)
+            draft["deep_task"] = app.create_task(deep_search(app, status, draft, profile, finder), update=update)
         return
     if action in ("words", "/words", "letters", "/letters", "/find"):
         message, keyboard, found = await discover(app, "letters" if "letters" in action else "words", requester=chat.id)
