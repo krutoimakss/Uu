@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import random
+from statistics import median
 import sqlite3
 import time
 from pathlib import Path
@@ -231,7 +232,7 @@ async def notify_find(app, name, requester):
         if not conn.execute("insert or ignore into alert_sent values (?,?,?)", (chat, name, time.time())).rowcount:
             continue
         try:
-            await app.bot.send_message(chat, f"♢ @{name} · короткое английское слово\nTelegram только что подтвердил доступность для профиля. Имя пока не закреплено. Цена продажи неизвестна.")
+            await app.bot.send_photo(chat, FOUND_PHOTO, caption=f"♢ @{name} · короткое английское слово\n{await valuation(app, name)}\nTelegram подтвердил доступность для профиля. Имя пока не закреплено.")
         except Forbidden:
             conn.execute("delete from alert_subscribers where chat=?", (chat,))
         except TelegramError as exc:
@@ -262,6 +263,30 @@ def result_keyboard():
                                  [Button("← В меню", callback_data="home")]])
 
 
+async def valuation(app, name):
+    dictionary = set(WORDS) | set(app.bot_data.get("words", ()))
+    def features(handle):
+        return (handle in dictionary, handle.isalpha(), "_" in handle)
+
+    score = 100 + max(0, 500 - 50 * (len(name) - 5))
+    score += 300 * (name in dictionary) + 100 * name.isalpha()
+    if time.monotonic() >= app.bot_data.get("sales_until", 0):
+        sales = []
+        try:
+            async with httpx.AsyncClient(timeout=4) as http:
+                response = await http.get(MARKET, params={"filter": "sold"})
+                response.raise_for_status()
+                sales = parse_market(response.text, sold_only=True)
+        except httpx.HTTPError:
+            pass
+        app.bot_data.update(sales=sales, sales_until=time.monotonic() + (600 if sales else 60))
+    prices = [price for other, price in app.bot_data["sales"] if other != name and price > 0
+              and len(other) == len(name) and features(name) == features(other)]
+    price_line = (f"≈ {median(prices):,.2f} GRAM · медиана {len(prices)} продаж"
+                  if len(prices) >= 3 else "GRAM · мало данных о продажах")
+    return f"Эло {min(1000, score)}/1000 · {price_line}"
+
+
 async def next_result(app, draft):
     while draft["candidates"]:
         name = draft["candidates"].pop(0)
@@ -270,7 +295,7 @@ async def next_result(app, draft):
             break
     else:
         return None
-    return f"✦ Кандидат  ·  @{name}\n\n{hint}"
+    return f"✦ Кандидат  ·  @{name}\n{await valuation(app, name)}\n\n{hint}"
 
 
 async def deep_names(app, http, profile, finder="rare"):
@@ -341,7 +366,7 @@ async def deep_search(app, status, draft, profile=None, finder="rare"):
             message = f"Проверено {checked}. Подходящих кандидатов в подборке не найдено."
             if unavailable:
                 message += f" Без результата проверки: {unavailable}."
-        if matches and message and app.bot_data.get("client"):
+        if matches and message:
             await status.edit_media(InputMediaPhoto(FOUND_PHOTO.read_bytes(), filename=FOUND_PHOTO.name, caption=message), reply_markup=result_keyboard())
         else:
             await status.edit_text(message or "После повторной проверки кандидатов не осталось.", reply_markup=result_keyboard())
@@ -362,27 +387,33 @@ async def discover(app, mode, requester=None):
         hints = await asyncio.gather(*(availability(app, name, http) for name in names)) if not app.bot_data.get("client") else [await availability(app, name) for name in names]
     rows = [(n, h) for n, h in zip(names, hints) if h in (PUBLIC, CANDIDATE)]
     lines = ["✦  ПОДБОР ИМЁН", ""]
-    lines.extend(f"@{n}  ·  {h}" for n, h in rows)
+    for name, hint in rows:
+        lines.append(f"@{name} · {await valuation(app, name)}")
+    if rows:
+        lines.append(rows[0][1])
     if not rows:
         lines.append("Подтверждённых кандидатов нет: имя занято, есть на Fragment или проверка недоступна.")
     lines.extend(["", "Окончательную доступность для регистрации проверяет Telegram.",
                   "Отправь @имя, чтобы добавить его в список."])
-    return "\n".join(lines), menu(), any(h == CANDIDATE for _, h in rows)
+    return "\n".join(lines), menu(), bool(rows)
 
 
-def parse_market(html):
+def parse_market(html, sold_only=False):
     soup = BeautifulSoup(html, "html.parser")
     lots = {}
     for row in soup.select("tr"):
         link = row.select_one('a[href^="/username/"]')
-        price = row.select_one(".table-cell-value.tm-value.icon-ton, .icon-ton")
+        if sold_only and not any(node.get_text(strip=True).lower() == "sold"
+                                 for node in row.select('[class*="tm-status-"]')):
+            continue
+        price = row.select_one(".tm-value.icon-ton, .tm-value.icon-gram, .icon-gram, .icon-ton")
         if not link or not price:
             continue
         name = link["href"].split("/")[-1]
         value = price.get_text(strip=True).replace(",", "").replace(" ", "").replace("\xa0", "")
         if re.fullmatch(r"[a-zA-Z0-9_]{1,32}", name) and re.fullmatch(r"\d+(?:\.\d+)?", value):
             lots[name] = float(value)
-    return sorted(lots.items(), key=lambda item: -item[1])[:8]
+    return sorted(lots.items(), key=lambda item: -item[1])
 
 
 async def market():
@@ -390,7 +421,7 @@ async def market():
         async with httpx.AsyncClient(timeout=12) as client:
             page = await client.get(MARKET, params={"filter": "auction", "sort": "price_desc"})
             page.raise_for_status()
-        lots = parse_market(page.text)
+        lots = parse_market(page.text)[:8]
     except httpx.HTTPError:
         lots = []
     if not lots:
@@ -398,7 +429,7 @@ async def market():
     lines = ["✦  АУКЦИОНЫ", "Имена с верхней части списка по цене", ""]
     buttons = []
     for name, price in lots:
-        lines.append(f"◇ @{name}  ·  {price:,.9f}".rstrip("0").rstrip(".") + " TON")
+        lines.append(f"◇ @{name}  ·  {price:,.9f}".rstrip("0").rstrip(".") + " GRAM")
         buttons.append([Button(f"↗ @{name}", url=MARKET + "username/" + name)])
     return "\n".join(lines), InlineKeyboardMarkup(buttons + [[Button("← В меню", callback_data="home")]])
 
@@ -515,10 +546,7 @@ async def handle(update: Update, context):
         elif action == "more" and draft.get("candidates"):
             message = await next_result(app, draft)
             if message:
-                if app.bot_data.get("client"):
-                    await update.effective_message.reply_photo(FOUND_PHOTO, caption=message, reply_markup=result_keyboard())
-                else:
-                    await update.effective_message.reply_text(message, reply_markup=result_keyboard())
+                await update.effective_message.reply_photo(FOUND_PHOTO, caption=message, reply_markup=result_keyboard())
             else:
                 await update.effective_message.reply_text("После повторной проверки кандидатов не осталось.", reply_markup=result_keyboard())
         else:
@@ -609,7 +637,7 @@ async def public_scan(app):
                         name = candidate(mode, words)
                         if await availability(app, name) == CANDIDATE:
                             await app.bot.send_photo(app.bot_data["owner"], FOUND_PHOTO,
-                                caption=f"✦ Новый кандидат  ·  @{name}\nTelegram подтвердил доступность для профиля в момент проверки. Имя не забронировано.\n\n/pause — приостановить, /resume — продолжить.",
+                                caption=f"✦ Новый кандидат  ·  @{name}\n{await valuation(app, name)}\nTelegram подтвердил доступность для профиля в момент проверки. Имя не забронировано.\n\n/pause — приостановить, /resume — продолжить.",
                                 reply_markup=menu())
                             break
             except Exception as exc:
@@ -670,7 +698,7 @@ async def scan(app):
                     conn.execute("update watch set state=? where name=?", (state, name))
                     caption = f"✦ @{name}  ·  {state}"
                     if state in ("свободно для канала", "получено"):
-                        await app.bot.send_photo(app.bot_data["owner"], FOUND_PHOTO, caption=caption, reply_markup=menu())
+                        await app.bot.send_photo(app.bot_data["owner"], FOUND_PHOTO, caption=caption + "\n" + await valuation(app, name), reply_markup=menu())
                     else:
                         await app.bot.send_message(app.bot_data["owner"], caption, reply_markup=menu())
             except errors.FloodWaitError as exc:
