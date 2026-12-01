@@ -147,12 +147,53 @@ def bot_variants(name):
             if variant != name and NAME.fullmatch(variant)]
 
 
-NO_CHECK = "Проверка регистрации сейчас недоступна. Владелец может включить её в настройках сервера. Привязка в чате не требуется."
+PUBLIC = "Публичный профиль и лот не найдены. Регистрация не подтверждена."
 
 
-async def availability(app, name):
+def fragment_hint(html, name):
+    soup = BeautifulSoup(html, "html.parser")
+    statuses = []
+    for row in soup.select("tr"):
+        link = row.select_one('a[href="/username/' + name + '"]')
+        labels = row.select(".tm-value, .table-cell-value")
+        exact = any(label.get_text(strip=True).lower() in (name, "@" + name) for label in labels)
+        if not link and not exact:
+            continue
+        statuses.extend((node.get_text(strip=True).lower(), node.get("class", []))
+                        for node in row.select('[class*="tm-status-"]') if node.get_text(strip=True))
+    if statuses and all(value == "unavailable" and "tm-status-unavail" in classes
+                        for value, classes in statuses):
+        return PUBLIC
+    return "имя на Fragment" if statuses else UNKNOWN
+
+
+async def public_search(http, name):
+    try:
+        for handle in [name, *bot_variants(name)]:
+            page = await http.get("https://t.me/" + handle, headers={"Accept-Language": "en"})
+            page.raise_for_status()
+            soup = BeautifulSoup(page.text, "html.parser")
+            if soup.select_one(".tgme_page_title"):
+                return "есть публичный профиль"
+            desc = soup.select_one(".tgme_page_description")
+            if not desc or not re.search(r"you can contact\s+@" + re.escape(handle) + r"\b",
+                                         desc.get_text(" ", strip=True), re.I):
+                return UNKNOWN
+        page = await http.get(MARKET, params={"query": name})
+        page.raise_for_status()
+        return fragment_hint(page.text, name)
+    except httpx.HTTPError:
+        return UNKNOWN
+
+
+async def availability(app, name, http=None):
     client = app.bot_data.get("client")
-    if not client or time.monotonic() < app.bot_data.get("retry_after", 0):
+    if not client:
+        if http is not None:
+            return await public_search(http, name)
+        async with httpx.AsyncClient(timeout=5) as public_http:
+            return await public_search(public_http, name)
+    if time.monotonic() < app.bot_data.get("retry_after", 0):
         return UNKNOWN
     try:
         for variant in bot_variants(name):
@@ -179,6 +220,7 @@ DEEP_BATCH = 24
 
 def result_keyboard():
     return InlineKeyboardMarkup([[Button("✧ Ещё варианты", callback_data="more")],
+                                 [Button("Идеи для ручной проверки", callback_data="ideas")],
                                  [Button("✎ Выбрать тему", callback_data="choose_topic")],
                                  [Button("← В меню", callback_data="home")]])
 
@@ -186,11 +228,12 @@ def result_keyboard():
 async def next_result(app, draft):
     while draft["candidates"]:
         name = draft["candidates"].pop(0)
-        if await availability(app, name) == CANDIDATE:
+        hint = await availability(app, name)
+        if hint in (PUBLIC, CANDIDATE):
             break
     else:
         return None
-    return f"✦ Кандидат  ·  @{name}\n\nTelegram подтвердил доступность для профиля в момент проверки. Имя не забронировано."
+    return f"✦ Кандидат  ·  @{name}\n\n{hint}"
 
 
 async def deep_names(app, http, profile):
@@ -235,9 +278,9 @@ async def deep_search(app, status, draft, profile=None):
                 seen[name] = None
                 if len(seen) > 512:
                     del seen[next(iter(seen))]
-                hint = await availability(app, name)
+                hint = await availability(app, name, http)
                 checked += 1
-                if hint == CANDIDATE:
+                if hint in (PUBLIC, CANDIDATE):
                     matches.append(name)
                 elif hint == "проверка не удалась":
                     unavailable += 1
@@ -251,10 +294,10 @@ async def deep_search(app, status, draft, profile=None):
         elif unavailable == checked:
             message = "Telegram не подтвердил доступность имён. Попробуй ещё раз позже."
         else:
-            message = f"Проверено {checked}. Доступных для регистрации имён в подборке не найдено."
+            message = f"Проверено {checked}. Подходящих кандидатов в подборке не найдено."
             if unavailable:
                 message += f" Без результата проверки: {unavailable}."
-        if matches and message:
+        if matches and message and app.bot_data.get("client"):
             await status.edit_media(InputMediaPhoto(FOUND_PHOTO.read_bytes(), filename=FOUND_PHOTO.name, caption=message), reply_markup=result_keyboard())
         else:
             await status.edit_text(message or "После повторной проверки кандидатов не осталось.", reply_markup=result_keyboard())
@@ -272,8 +315,8 @@ async def discover(app, mode):
             name = candidate(kind, words)
             if name not in names:
                 names.append(name)
-        hints = [await availability(app, name) for name in names]
-    rows = [(n, h) for n, h in zip(names, hints) if h == CANDIDATE]
+        hints = await asyncio.gather(*(availability(app, name, http) for name in names)) if not app.bot_data.get("client") else [await availability(app, name) for name in names]
+    rows = [(n, h) for n, h in zip(names, hints) if h in (PUBLIC, CANDIDATE)]
     lines = ["✦  ПОДБОР ИМЁН", ""]
     lines.extend(f"@{n}  ·  {h}" for n, h in rows)
     if not rows:
@@ -380,11 +423,8 @@ async def handle(update: Update, context):
             label += "\nДля перевода произвольной темы используется MyMemory."
         await update.effective_message.reply_text(label, reply_markup=personal_keyboard(settings))
         return
-    if action in ("normal", "/normal", "more", "run_personal", "words", "/words", "letters", "/letters", "/find") and not app.bot_data.get("client"):
+    if action in ("normal", "/normal", "run_personal", "words", "/words", "letters", "/letters", "/find"):
         draft["ideas_mode"] = action
-        await update.effective_message.reply_text(NO_CHECK, reply_markup=InlineKeyboardMarkup([
-            [Button("Идеи для ручной проверки", callback_data="ideas")], [Button("← В меню", callback_data="home")]]))
-        return
     if action == "ideas":
         mode = draft.get("ideas_mode", "normal")
         profile = None
@@ -410,7 +450,10 @@ async def handle(update: Update, context):
         elif action == "more" and draft.get("candidates"):
             message = await next_result(app, draft)
             if message:
-                await update.effective_message.reply_photo(FOUND_PHOTO, caption=message, reply_markup=result_keyboard())
+                if app.bot_data.get("client"):
+                    await update.effective_message.reply_photo(FOUND_PHOTO, caption=message, reply_markup=result_keyboard())
+                else:
+                    await update.effective_message.reply_text(message, reply_markup=result_keyboard())
             else:
                 await update.effective_message.reply_text("После повторной проверки кандидатов не осталось.", reply_markup=result_keyboard())
         else:
