@@ -305,7 +305,12 @@ async def handle(update: Update, context):
         if len(command) == 2 and command[0] == "/start" and code and hmac.compare_digest(command[1].encode(), code.encode()):
             app.bot_data["owner"] = update.effective_user.id
             db(app).execute("insert or replace into owner values (1,?)", (update.effective_user.id,))
-    if not chat or chat.type != "private" or update.effective_user.id != app.bot_data["owner"]:
+    if not chat or chat.type != "private":
+        return
+    if update.effective_user.id != app.bot_data["owner"]:
+        if (update.effective_message.text or "").split("@", 1)[0].split()[:1] == ["/start"]:
+            await update.effective_message.reply_text("Бот работает в личном режиме. Этот аккаунт не привязан. Открой бота из аккаунта владельца.")
+            logging.warning("Start answered: unlinked account")
         if update.callback_query:
             await update.callback_query.answer()
         return
@@ -429,7 +434,13 @@ async def handle(update: Update, context):
         message = HOME
         photo = MENU_PHOTO
     if photo:
-        await update.effective_message.reply_photo(photo, caption=message, reply_markup=keyboard)
+        try:
+            await update.effective_message.reply_photo(photo, caption=message, reply_markup=keyboard)
+        except (BadRequest, NetworkError, OSError) as exc:
+            logging.warning("Photo reply failed (%s); sending text", type(exc).__name__)
+            await update.effective_message.reply_text(message, reply_markup=keyboard)
+        if message == HOME:
+            logging.warning("Home menu accepted by Telegram")
     else:
         await update.effective_message.reply_text(message, reply_markup=keyboard)
 
