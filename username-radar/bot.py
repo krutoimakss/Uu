@@ -157,21 +157,56 @@ def fragment_hint(html, name):
     return "имя на Fragment" if statuses else UNKNOWN
 
 
+def bot_variants(name):
+    name = name.lower()
+    stem = name.removesuffix("bot").rstrip("_") if name.endswith("bot") else name
+    return [variant for variant in (stem + "bot", stem + "_bot")
+            if variant != name and NAME.fullmatch(variant)]
+
+
+def profile_kind(html, name):
+    soup = BeautifulSoup(html, "html.parser")
+    action = soup.select_one(".tgme_action_button_new, .tgme_action_button")
+    title = soup.select_one("meta[property='og:title']")
+    if ((action and action.get_text(" ", strip=True).lower() in ("start bot", "launch bot", "open app"))
+            or (title and title.get("content", "").lower() == "telegram: launch @" + name)):
+        return "bot"
+    if soup.select_one(".tgme_page_title"):
+        return "profile"
+    description = soup.select_one(".tgme_page_description")
+    if description and re.search(r"you can contact\s+@" + re.escape(name) + r"\b",
+                                 description.get_text(" ", strip=True), re.I):
+        return "absent"
+    return "unknown"
+
+
+async def public_profile(http, name):
+    page = await http.get("https://t.me/" + name, headers={"Accept-Language": "en"})
+    page.raise_for_status()
+    return profile_kind(page.text, name)
+
+
 async def public_hint(http, name):
     try:
-        page = await http.get("https://t.me/" + name)
-        page.raise_for_status()
-        soup = BeautifulSoup(page.text, "html.parser")
-        description = soup.select_one(".tgme_page_description")
-        if soup.select_one(".tgme_page_title"):
+        kind = await public_profile(http, name)
+        if kind in ("bot", "profile"):
             return "есть публичный профиль"
-        if description and "you can contact" in description.get_text(" ", strip=True).lower():
+        if kind == "absent":
             market = await http.get(MARKET, params={"query": name})
             market.raise_for_status()
-            return fragment_hint(market.text, name)
+            hint = fragment_hint(market.text, name)
+            if hint != CANDIDATE:
+                return hint
+            for variant in bot_variants(name):
+                alias = await public_profile(http, variant)
+                if alias == "bot":
+                    return "существует бот @" + variant
+                if alias != "absent":
+                    return UNKNOWN
+            return CANDIDATE
     except httpx.HTTPError:
         pass
-    return "проверка не удалась"
+    return UNKNOWN
 
 
 DEEP_BATCH = 24
@@ -505,6 +540,17 @@ async def scan(app):
                 try:
                     free = await client(functions.channels.CheckUsernameRequest(channel, name))
                     state = "свободно" if free else "занято"
+                    if free:
+                        for variant in bot_variants(name):
+                            try:
+                                resolved = await client(functions.contacts.ResolveUsernameRequest(variant))
+                            except errors.UsernameNotOccupiedError:
+                                continue
+                            if any(getattr(user, "bot", False) and user.id == getattr(resolved.peer, "user_id", None)
+                                   for user in resolved.users):
+                                state = "существует бот @" + variant
+                                free = False
+                                break
                     if free and conn.execute("select armed from settings").fetchone()[0]:
                         current = (await client(functions.channels.GetChannelsRequest([channel]))).chats[0]
                         if current.username or getattr(current, "usernames", None):
