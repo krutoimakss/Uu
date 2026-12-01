@@ -1,5 +1,4 @@
 import asyncio
-import hmac
 import logging
 import os
 import re
@@ -29,7 +28,11 @@ MENU_PHOTO = ASSETS / "menu.jpg"
 FOUND_PHOTO = ASSETS / "found.jpg"
 
 
-def menu():
+def menu(owner=True):
+    if not owner:
+        return InlineKeyboardMarkup([[Button("⌕ Долгий поиск", callback_data="deep")],
+            [Button("✦ Английские слова", callback_data="words"), Button("✧ Наборы букв", callback_data="letters")],
+            [Button("✧ Аукционы", callback_data="market"), Button("→ Fragment", url=MARKET)]])
     return InlineKeyboardMarkup([
         [Button("⌕ Долгий поиск", callback_data="deep")],
         [Button("✦ Английские слова", callback_data="words"), Button("✧ Наборы букв", callback_data="letters")],
@@ -180,10 +183,10 @@ def result_keyboard():
                                  [Button("← В меню", callback_data="home")]])
 
 
-async def next_result(app):
+async def next_result(draft):
     async with httpx.AsyncClient(timeout=5) as http:
-        while app.bot_data["candidates"]:
-            name = app.bot_data["candidates"].pop(0)
+        while draft["candidates"]:
+            name = draft["candidates"].pop(0)
             if await public_hint(http, name) == CANDIDATE:
                 break
         else:
@@ -191,7 +194,7 @@ async def next_result(app):
     return f"✦ Кандидат  ·  @{name}\n\nПубличный профиль не найден. Доступность для регистрации ещё не подтверждена."
 
 
-async def deep_search(app, status, profile=None):
+async def deep_search(app, status, draft, profile=None):
     checked = 0
     matches = []
     unavailable = 0
@@ -199,7 +202,7 @@ async def deep_search(app, status, profile=None):
         async with httpx.AsyncClient(timeout=5) as http:
             themed = personal_names(profile) if profile else []
             words = [] if profile else await word_pool(app, http)
-            seen = app.bot_data.setdefault("recent_names", {})
+            seen = draft.setdefault("recent_names", {})
             if profile:
                 themed.sort(key=lambda name: name in seen)
             total = min(DEEP_BATCH, len(themed)) if profile else DEEP_BATCH
@@ -221,9 +224,9 @@ async def deep_search(app, status, profile=None):
                     await status.edit_text(f"⌕ Ищу имена… Проверено {checked} из {total}.")
                 if checked < total:
                     await asyncio.sleep(2)
-        app.bot_data["candidates"] = sorted(matches, key=len)
+        draft["candidates"] = sorted(matches, key=len)
         if matches:
-            message = await next_result(app)
+            message = await next_result(draft)
         elif unavailable == checked:
             message = "Не удалось проверить подборку в Telegram и Fragment. Попробуй ещё раз позже."
         else:
@@ -299,20 +302,7 @@ def db(app):
 async def handle(update: Update, context):
     app = context.application
     chat = update.effective_chat
-    if chat and chat.type == "private" and not app.bot_data["owner"]:
-        command = (update.effective_message.text or "").split()
-        code = os.getenv("PAIR_CODE")
-        if len(command) == 2 and command[0] == "/start" and code and hmac.compare_digest(command[1].encode(), code.encode()):
-            app.bot_data["owner"] = update.effective_user.id
-            db(app).execute("insert or replace into owner values (1,?)", (update.effective_user.id,))
     if not chat or chat.type != "private":
-        return
-    if update.effective_user.id != app.bot_data["owner"]:
-        if (update.effective_message.text or "").split("@", 1)[0].split()[:1] == ["/start"]:
-            await update.effective_message.reply_text("Бот работает в личном режиме. Этот аккаунт не привязан. Открой бота из аккаунта владельца.")
-            logging.warning("Start answered: unlinked account")
-        if update.callback_query:
-            await update.callback_query.answer()
         return
     query = update.callback_query
     if query:
@@ -325,6 +315,12 @@ async def handle(update: Update, context):
         except NetworkError:
             logging.warning("Button acknowledgement unavailable; continuing action")
     action = query.data if query else (update.effective_message.text or "").strip()
+    owner = update.effective_user.id == app.bot_data["owner"]
+    if not owner and (action in ("arm", "off", "status", "/pause", "/resume", "list", "/list")
+                      or action.startswith(("/watch ", "/remove ", "@"))):
+        await update.effective_message.reply_text("Этот раздел управляет каналом владельца. Для поиска нажми «Долгий поиск».",
+                                                reply_markup=menu(False))
+        return
     conn = db(app)
     keyboard = menu()
     photo = None
@@ -364,11 +360,11 @@ async def handle(update: Update, context):
         await update.effective_message.reply_text(label, reply_markup=personal_keyboard(settings))
         return
     if action in ("normal", "/normal", "more", "run_personal"):
-        task = app.bot_data.get("deep_task")
+        task = draft.get("deep_task")
         if task and not task.done():
             await update.effective_message.reply_text("⌕ Поиск уже идёт. Результат появится в сообщении со счётчиком.")
-        elif action == "more" and app.bot_data.get("candidates"):
-            message = await next_result(app)
+        elif action == "more" and draft.get("candidates"):
+            message = await next_result(draft)
             if message:
                 await update.effective_message.reply_photo(FOUND_PHOTO, caption=message, reply_markup=result_keyboard())
             else:
@@ -387,10 +383,10 @@ async def handle(update: Update, context):
             else:
                 profile = draft.get("last_profile") if action == "more" else None
             draft["last_profile"] = profile
-            app.bot_data["candidates"] = []
+            draft["candidates"] = []
             detail = f" · {' '.join(profile[0])} · {STYLES[profile[2]][0]}" if profile else ""
             status = await update.effective_message.reply_text(f"⌕ Ищу имена{detail}…")
-            app.bot_data["deep_task"] = app.create_task(deep_search(app, status, profile), update=update)
+            draft["deep_task"] = app.create_task(deep_search(app, status, draft, profile), update=update)
         return
     if action in ("words", "/words", "letters", "/letters", "/find"):
         message, keyboard, found = await discover(app, "letters" if "letters" in action else "words")
@@ -433,6 +429,8 @@ async def handle(update: Update, context):
     else:
         message = HOME
         photo = MENU_PHOTO
+    if not owner and keyboard == menu():
+        keyboard = menu(False)
     if photo:
         try:
             await update.effective_message.reply_photo(photo, caption=message, reply_markup=keyboard)
