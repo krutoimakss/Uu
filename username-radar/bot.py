@@ -10,7 +10,7 @@ from pathlib import Path
 import httpx
 from bs4 import BeautifulSoup
 from telegram import InputMediaPhoto, InlineKeyboardButton as Button, InlineKeyboardMarkup, Update
-from telegram.error import BadRequest, NetworkError
+from telegram.error import BadRequest, NetworkError, Forbidden, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, MessageHandler, filters
 from telethon import TelegramClient, errors, functions, utils
 from telethon.sessions import StringSession
@@ -31,10 +31,12 @@ FOUND_PHOTO = ASSETS / "found.jpg"
 def menu(owner=True):
     if not owner:
         return InlineKeyboardMarkup([[Button("⌕ Долгий поиск", callback_data="deep")],
+        [Button("♢ Уведомления о находках", callback_data="alerts")],
             [Button("✦ Английские слова", callback_data="words"), Button("✧ Наборы букв", callback_data="letters")],
             [Button("✧ Аукционы", callback_data="market"), Button("→ Fragment", url=MARKET)]])
     return InlineKeyboardMarkup([
         [Button("⌕ Долгий поиск", callback_data="deep")],
+        [Button("♢ Уведомления о находках", callback_data="alerts")],
         [Button("✦ Английские слова", callback_data="words"), Button("✧ Наборы букв", callback_data="letters")],
         [Button("✧ Аукционы", callback_data="market"), Button("☆ Мой список", callback_data="list")],
         [Button("◎ Слежение", callback_data="status"), Button("→ Fragment", url=MARKET)],
@@ -186,7 +188,7 @@ async def public_search(http, name):
         return UNKNOWN
 
 
-async def availability(app, name, http=None):
+async def availability(app, name, http=None, requester=None):
     client = app.bot_data.get("client")
     if not client:
         if http is not None:
@@ -205,7 +207,11 @@ async def availability(app, name, http=None):
                    for user in resolved.users):
                 return "существует бот @" + variant
         available = await client(functions.account.CheckUsernameRequest(name))
-        return CANDIDATE if available is True else "занято"
+        if available is not True:
+            return "занято"
+        if 5 <= len(name) <= 7 and (name in WORDS or name in app.bot_data.get("words", ())):
+            await notify_find(app, name, requester)
+        return CANDIDATE
     except (errors.UsernameOccupiedError, errors.UsernameInvalidError, errors.UsernamePurchaseAvailableError):
         return "недоступно для регистрации"
     except errors.FloodWaitError as exc:
@@ -213,6 +219,37 @@ async def availability(app, name, http=None):
     except (errors.RPCError, OSError, asyncio.TimeoutError):
         pass
     return UNKNOWN
+
+
+async def notify_find(app, name, requester):
+    conn = db(app)
+    recipients = {row[0] for row in conn.execute("select chat from alert_subscribers")}
+    if requester is not None:
+        recipients.add(requester)
+    for chat in recipients:
+        # Reserve before awaiting so concurrent checks cannot deliver twice.
+        if not conn.execute("insert or ignore into alert_sent values (?,?,?)", (chat, name, time.time())).rowcount:
+            continue
+        try:
+            await app.bot.send_message(chat, f"♢ @{name} · короткое английское слово\nTelegram только что подтвердил доступность для профиля. Имя пока не закреплено. Цена продажи неизвестна.")
+        except Forbidden:
+            conn.execute("delete from alert_subscribers where chat=?", (chat,))
+        except TelegramError as exc:
+            conn.execute("delete from alert_sent where chat=? and name=?", (chat, name))
+            logging.warning("Find notification failed (%s)", type(exc).__name__)
+
+
+async def monitor_finds(app):
+    names = []
+    while True:
+        conn = db(app)
+        conn.execute("delete from alert_sent where sent < ?", (time.time() - 86400,))
+        if conn.execute("select 1 from alert_subscribers limit 1").fetchone():
+            if not names:
+                names = [w for w in WORDS if 5 <= len(w) <= 7]
+                random.shuffle(names)
+            await availability(app, names.pop())
+        await asyncio.sleep(max(60, app.bot_data.get("retry_after", 0) - time.monotonic()))
 
 
 DEEP_BATCH = 24
@@ -278,7 +315,7 @@ async def deep_search(app, status, draft, profile=None):
                 seen[name] = None
                 if len(seen) > 512:
                     del seen[next(iter(seen))]
-                hint = await availability(app, name, http)
+                hint = await availability(app, name, http, requester=status.chat_id)
                 checked += 1
                 if hint in (PUBLIC, CANDIDATE):
                     matches.append(name)
@@ -306,7 +343,7 @@ async def deep_search(app, status, draft, profile=None):
         await status.edit_text("Поиск прервался. Нажми кнопку, чтобы повторить.", reply_markup=result_keyboard())
 
 
-async def discover(app, mode):
+async def discover(app, mode, requester=None):
     async with httpx.AsyncClient(timeout=5) as http:
         words = await word_pool(app, http) if mode == "words" else WORDS
         names = []
@@ -386,6 +423,20 @@ async def handle(update: Update, context):
                                                 reply_markup=menu(False))
         return
     conn = db(app)
+    if action in ("alerts", "alerts_on", "alerts_off"):
+        if action == "alerts_on":
+            conn.execute("insert or ignore into alert_subscribers values (?)", (chat.id,))
+        elif action == "alerts_off":
+            conn.execute("delete from alert_subscribers where chat=?", (chat.id,))
+        enabled = conn.execute("select 1 from alert_subscribers where chat=?", (chat.id,)).fetchone()
+        message = "♢ Уведомления " + ("включены." if enabled else "выключены.")
+        message += "\nСледим за английскими словами из 5–7 букв. Сигнал приходит при подтверждении доступности Telegram."
+        if not app.bot_data.get("client"):
+            message += "\nСейчас доступна только публичная проверка. Подтверждённых сигналов пока не будет."
+        await update.effective_message.reply_text(message, reply_markup=InlineKeyboardMarkup([
+            [Button("Выключить" if enabled else "Включить", callback_data="alerts_off" if enabled else "alerts_on")],
+            [Button("← В меню", callback_data="home")]]))
+        return
     keyboard = menu()
     photo = None
     draft = context.user_data
@@ -476,7 +527,7 @@ async def handle(update: Update, context):
             draft["deep_task"] = app.create_task(deep_search(app, status, draft, profile), update=update)
         return
     if action in ("words", "/words", "letters", "/letters", "/find"):
-        message, keyboard, found = await discover(app, "letters" if "letters" in action else "words")
+        message, keyboard, found = await discover(app, "letters" if "letters" in action else "words", requester=chat.id)
         photo = FOUND_PHOTO if found else None
     elif action in ("/pause", "/resume"):
         conn.execute("update discovery set enabled=?", (int(action == "/resume"),))
@@ -619,6 +670,8 @@ async def start(app):
     store.mkdir(exist_ok=True, parents=True)
     conn = sqlite3.connect(store / "radar.sqlite", isolation_level=None)
     conn.executescript("""
+        create table if not exists alert_subscribers(chat integer primary key);
+        create table if not exists alert_sent(chat integer,name text,sent real,primary key(chat,name));
         create table if not exists watch(name text primary key,state text default 'в очереди', checked real default 0);
         create table if not exists owner(slot integer primary key, user_id integer);
         create table if not exists discovery(enabled integer);
@@ -634,6 +687,7 @@ async def start(app):
         if not await client.is_user_authorized():
             raise RuntimeError("User session requires authorization")
         app.bot_data["client"] = client
+        app.bot_data["monitor"] = asyncio.create_task(monitor_finds(app))
         if not os.getenv("CHANNEL_ID"):
             app.bot_data["task"] = asyncio.create_task(public_scan(app))
             return
@@ -649,6 +703,9 @@ async def start(app):
 
 
 async def stop(app):
+    if task := app.bot_data.get("monitor"):
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
     if task := app.bot_data.get("task"):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
