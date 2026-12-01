@@ -194,23 +194,45 @@ async def next_result(draft):
     return f"✦ Кандидат  ·  @{name}\n\nПубличный профиль не найден. Доступность для регистрации ещё не подтверждена."
 
 
+async def deep_names(app, http, profile):
+    if profile and profile[1] == "ru":
+        return personal_names(profile)
+    if profile:
+        roots, _, style = profile
+        accents = STYLES[style][1].split()
+        words = list(roots)
+        try:
+            result = await http.get("https://api.datamuse.com/words",
+                                    params={"ml": " ".join(roots), "topics": ",".join(accents), "max": 100})
+            result.raise_for_status()
+            words.extend(item["word"] for item in result.json()
+                         if isinstance(item, dict) and isinstance(item.get("word"), str))
+        except (httpx.HTTPError, ValueError, TypeError):
+            pass
+    else:
+        words = await word_pool(app, http)
+    options = list(dict.fromkeys(word for word in words if re.fullmatch("[a-z]{5,32}", word)))
+    random.shuffle(options)
+    return options
+
+
 async def deep_search(app, status, draft, profile=None):
     checked = 0
     matches = []
     unavailable = 0
     try:
         async with httpx.AsyncClient(timeout=5) as http:
-            themed = personal_names(profile) if profile else []
-            words = [] if profile else await word_pool(app, http)
+            options = await deep_names(app, http, profile)
             seen = draft.setdefault("recent_names", {})
-            if profile:
-                themed.sort(key=lambda name: name in seen)
-            total = min(DEEP_BATCH, len(themed)) if profile else DEEP_BATCH
-            for index in range(total):
-                mode = "words" if index % 2 == 0 else "letters"
-                name = themed[index] if profile else candidate(mode, words)
-                while not profile and name in seen:
-                    name = candidate(mode, words)
+            options.sort(key=lambda name: name in seen)
+            batch = options[:DEEP_BATCH]
+            total = len(batch)
+            if not batch:
+                draft["candidates"] = []
+                await status.edit_text("По этой теме не нашлось слов подходящей длины. Попробуй другую тему.",
+                                       reply_markup=result_keyboard())
+                return
+            for name in batch:
                 seen[name] = None
                 if len(seen) > 512:
                     del seen[next(iter(seen))]
