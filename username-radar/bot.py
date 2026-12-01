@@ -136,25 +136,8 @@ async def word_pool(app, http):
     return pool
 
 
-CANDIDATE = "профиль и лот не найдены"
+CANDIDATE = "Telegram подтвердил доступность для профиля при проверке"
 UNKNOWN = "проверка не удалась"
-
-
-def fragment_hint(html, name):
-    soup = BeautifulSoup(html, "html.parser")
-    statuses = []
-    for row in soup.select("tr"):
-        link = row.select_one('a[href="/username/' + name + '"]')
-        labels = row.select(".tm-value, .table-cell-value")
-        exact = any(label.get_text(strip=True).lower() in (name, "@" + name) for label in labels)
-        if not link and not exact:
-            continue
-        statuses.extend((node.get_text(strip=True).lower(), node.get("class", []))
-                        for node in row.select('[class*="tm-status-"]') if node.get_text(strip=True))
-    if statuses and all(value == "unavailable" and "tm-status-unavail" in classes
-                        for value, classes in statuses):
-        return CANDIDATE
-    return "имя на Fragment" if statuses else UNKNOWN
 
 
 def bot_variants(name):
@@ -164,47 +147,29 @@ def bot_variants(name):
             if variant != name and NAME.fullmatch(variant)]
 
 
-def profile_kind(html, name):
-    soup = BeautifulSoup(html, "html.parser")
-    action = soup.select_one(".tgme_action_button_new, .tgme_action_button")
-    title = soup.select_one("meta[property='og:title']")
-    if ((action and action.get_text(" ", strip=True).lower() in ("start bot", "launch bot", "open app"))
-            or (title and title.get("content", "").lower() == "telegram: launch @" + name)):
-        return "bot"
-    if soup.select_one(".tgme_page_title"):
-        return "profile"
-    description = soup.select_one(".tgme_page_description")
-    if description and re.search(r"you can contact\s+@" + re.escape(name) + r"\b",
-                                 description.get_text(" ", strip=True), re.I):
-        return "absent"
-    return "unknown"
+NO_CHECK = "Проверка регистрации сейчас недоступна. Владелец может включить её в настройках сервера. Привязка в чате не требуется."
 
 
-async def public_profile(http, name):
-    page = await http.get("https://t.me/" + name, headers={"Accept-Language": "en"})
-    page.raise_for_status()
-    return profile_kind(page.text, name)
-
-
-async def public_hint(http, name):
+async def availability(app, name):
+    client = app.bot_data.get("client")
+    if not client or time.monotonic() < app.bot_data.get("retry_after", 0):
+        return UNKNOWN
     try:
-        kind = await public_profile(http, name)
-        if kind in ("bot", "profile"):
-            return "есть публичный профиль"
-        if kind == "absent":
-            market = await http.get(MARKET, params={"query": name})
-            market.raise_for_status()
-            hint = fragment_hint(market.text, name)
-            if hint != CANDIDATE:
-                return hint
-            for variant in bot_variants(name):
-                alias = await public_profile(http, variant)
-                if alias == "bot":
-                    return "существует бот @" + variant
-                if alias != "absent":
-                    return UNKNOWN
-            return CANDIDATE
-    except httpx.HTTPError:
+        for variant in bot_variants(name):
+            try:
+                resolved = await client(functions.contacts.ResolveUsernameRequest(variant))
+            except errors.UsernameNotOccupiedError:
+                continue
+            if any(getattr(user, "bot", False) and user.id == getattr(resolved.peer, "user_id", None)
+                   for user in resolved.users):
+                return "существует бот @" + variant
+        available = await client(functions.account.CheckUsernameRequest(name))
+        return CANDIDATE if available is True else "занято"
+    except (errors.UsernameOccupiedError, errors.UsernameInvalidError, errors.UsernamePurchaseAvailableError):
+        return "недоступно для регистрации"
+    except errors.FloodWaitError as exc:
+        app.bot_data["retry_after"] = time.monotonic() + exc.seconds + 1
+    except (errors.RPCError, OSError, asyncio.TimeoutError):
         pass
     return UNKNOWN
 
@@ -218,15 +183,14 @@ def result_keyboard():
                                  [Button("← В меню", callback_data="home")]])
 
 
-async def next_result(draft):
-    async with httpx.AsyncClient(timeout=5) as http:
-        while draft["candidates"]:
-            name = draft["candidates"].pop(0)
-            if await public_hint(http, name) == CANDIDATE:
-                break
-        else:
-            return None
-    return f"✦ Кандидат  ·  @{name}\n\nПубличный профиль не найден. Доступность для регистрации ещё не подтверждена."
+async def next_result(app, draft):
+    while draft["candidates"]:
+        name = draft["candidates"].pop(0)
+        if await availability(app, name) == CANDIDATE:
+            break
+    else:
+        return None
+    return f"✦ Кандидат  ·  @{name}\n\nTelegram подтвердил доступность для профиля в момент проверки. Имя не забронировано."
 
 
 async def deep_names(app, http, profile):
@@ -271,7 +235,7 @@ async def deep_search(app, status, draft, profile=None):
                 seen[name] = None
                 if len(seen) > 512:
                     del seen[next(iter(seen))]
-                hint = await public_hint(http, name)
+                hint = await availability(app, name)
                 checked += 1
                 if hint == CANDIDATE:
                     matches.append(name)
@@ -283,11 +247,11 @@ async def deep_search(app, status, draft, profile=None):
                     await asyncio.sleep(2)
         draft["candidates"] = sorted(matches, key=len)
         if matches:
-            message = await next_result(draft)
+            message = await next_result(app, draft)
         elif unavailable == checked:
-            message = "Не удалось проверить подборку в Telegram и Fragment. Попробуй ещё раз позже."
+            message = "Telegram не подтвердил доступность имён. Попробуй ещё раз позже."
         else:
-            message = f"Проверено {checked}. В этой подборке кандидатов без публичного профиля не нашлось."
+            message = f"Проверено {checked}. Доступных для регистрации имён в подборке не найдено."
             if unavailable:
                 message += f" Без результата проверки: {unavailable}."
         if matches and message:
@@ -308,7 +272,7 @@ async def discover(app, mode):
             name = candidate(kind, words)
             if name not in names:
                 names.append(name)
-        hints = await asyncio.gather(*(public_hint(http, name) for name in names))
+        hints = [await availability(app, name) for name in names]
     rows = [(n, h) for n, h in zip(names, hints) if h == CANDIDATE]
     lines = ["✦  ПОДБОР ИМЁН", ""]
     lines.extend(f"@{n}  ·  {h}" for n, h in rows)
@@ -416,12 +380,35 @@ async def handle(update: Update, context):
             label += "\nДля перевода произвольной темы используется MyMemory."
         await update.effective_message.reply_text(label, reply_markup=personal_keyboard(settings))
         return
+    if action in ("normal", "/normal", "more", "run_personal", "words", "/words", "letters", "/letters", "/find") and not app.bot_data.get("client"):
+        draft["ideas_mode"] = action
+        await update.effective_message.reply_text(NO_CHECK, reply_markup=InlineKeyboardMarkup([
+            [Button("Идеи для ручной проверки", callback_data="ideas")], [Button("← В меню", callback_data="home")]]))
+        return
+    if action == "ideas":
+        mode = draft.get("ideas_mode", "normal")
+        profile = None
+        if mode == "run_personal" and all(settings.get(k) for k in ("lang", "style", "text")):
+            try:
+                roots = await topic_roots(settings["text"], settings["lang"])
+            except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
+                roots = []
+            if not roots:
+                await update.effective_message.reply_text("Не удалось подготовить тему.", reply_markup=personal_keyboard(settings))
+                return
+            profile = (roots, settings["lang"], settings["style"])
+        async with httpx.AsyncClient(timeout=5) as http:
+            ideas = ([candidate("letters", WORDS) for _ in range(5)] if mode in ("letters", "/letters")
+                     else (await deep_names(app, http, profile))[:5])
+        await update.effective_message.reply_text("Идеи · доступность не проверена\n\n" + "\n".join(ideas)
+            + "\n\nПроверь имя в Telegram в настройках профиля.", reply_markup=menu(owner))
+        return
     if action in ("normal", "/normal", "more", "run_personal"):
         task = draft.get("deep_task")
         if task and not task.done():
             await update.effective_message.reply_text("⌕ Поиск уже идёт. Результат появится в сообщении со счётчиком.")
         elif action == "more" and draft.get("candidates"):
-            message = await next_result(draft)
+            message = await next_result(app, draft)
             if message:
                 await update.effective_message.reply_photo(FOUND_PHOTO, caption=message, reply_markup=result_keyboard())
             else:
@@ -461,10 +448,10 @@ async def handle(update: Update, context):
     elif action in ("status", "arm", "off"):
         if action == "off":
             conn.execute("update settings set armed=0")
-        elif action == "arm" and app.bot_data.get("client"):
+        elif action == "arm" and app.bot_data.get("channel"):
             conn.execute("update settings set armed=1")
         armed = conn.execute("select armed from settings").fetchone()[0]
-        ready = bool(app.bot_data.get("client"))
+        ready = bool(app.bot_data.get("channel"))
         message = "◎  СЛЕЖЕНИЕ\n\n" + ("Проверка списка включена." if ready else "Для проверки имён подключи аккаунт и канал в настройках запуска.")
         if ready:
             message += "\nЗахват " + ("включён." if armed else "выключен.") + "\nПроверяю список и новые сочетания автоматически. При включённом захвате первое свободное имя назначу каналу."
@@ -510,9 +497,9 @@ async def public_scan(app):
                     words = await word_pool(app, http) if mode == "words" else WORDS
                     for _ in range(3):
                         name = candidate(mode, words)
-                        if await public_hint(http, name) == CANDIDATE:
+                        if await availability(app, name) == CANDIDATE:
                             await app.bot.send_photo(app.bot_data["owner"], FOUND_PHOTO,
-                                caption=f"✦ Новый кандидат  ·  @{name}\nПубличный профиль не найден. Доступность для регистрации ещё не подтверждена.\n\n/pause — приостановить, /resume — продолжить.",
+                                caption=f"✦ Новый кандидат  ·  @{name}\nTelegram подтвердил доступность для профиля в момент проверки. Имя не забронировано.\n\n/pause — приостановить, /resume — продолжить.",
                                 reply_markup=menu())
                             break
             except Exception as exc:
@@ -539,7 +526,7 @@ async def scan(app):
             try:
                 try:
                     free = await client(functions.channels.CheckUsernameRequest(channel, name))
-                    state = "свободно" if free else "занято"
+                    state = "свободно для канала" if free else "занято"
                     if free:
                         for variant in bot_variants(name):
                             try:
@@ -567,12 +554,12 @@ async def scan(app):
                     state = "доступно через Fragment"
                 except errors.UsernameInvalidError:
                     state = "недопустимо"
-                if generated and state in ("свободно", "получено"):
+                if generated and state in ("свободно для канала", "получено"):
                     conn.execute("insert or ignore into watch(name,state,checked) values (?,?,?)", (name, state, time.time()))
-                if state != old and (not generated or state in ("свободно", "получено", "у канала уже есть имя")):
+                if state != old and (not generated or state in ("свободно для канала", "получено", "у канала уже есть имя")):
                     conn.execute("update watch set state=? where name=?", (state, name))
                     caption = f"✦ @{name}  ·  {state}"
-                    if state in ("свободно", "получено"):
+                    if state in ("свободно для канала", "получено"):
                         await app.bot.send_photo(app.bot_data["owner"], FOUND_PHOTO, caption=caption, reply_markup=menu())
                     else:
                         await app.bot.send_message(app.bot_data["owner"], caption, reply_markup=menu())
@@ -603,6 +590,10 @@ async def start(app):
         await client.connect()
         if not await client.is_user_authorized():
             raise RuntimeError("User session requires authorization")
+        app.bot_data["client"] = client
+        if not os.getenv("CHANNEL_ID"):
+            app.bot_data["task"] = asyncio.create_task(public_scan(app))
+            return
         target = int(os.environ["CHANNEL_ID"])
         async for dialog in client.iter_dialogs():
             if dialog.is_channel and utils.get_peer_id(dialog.entity) == target:
@@ -611,8 +602,7 @@ async def start(app):
         else:
             raise RuntimeError("Configured channel missing from dialogs")
         app.bot_data["task"] = asyncio.create_task(scan(app))
-    else:
-        app.bot_data["task"] = asyncio.create_task(public_scan(app))
+
 
 
 async def stop(app):
